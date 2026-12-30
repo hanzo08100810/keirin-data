@@ -28,7 +28,7 @@ from bs4 import BeautifulSoup
 import pandas as pd
 from io import StringIO
 import time, re, json, random, argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 from tqdm import tqdm
 from pathlib import Path
 
@@ -67,6 +67,9 @@ def make_headers(ua=None):
         "Sec-Fetch-Site": "none",
         "Cache-Control": "max-age=0",
     }
+
+PREF_RE = re.compile("(" + "|".join(r"\s*".join(p) for p in "北海道 青森 岩手 宮城 秋田 山形 福島 茨城 栃木 群馬 埼玉 千葉 東京 神奈川 新潟 富山 石川 福井 山梨 長野 岐阜 静岡 愛知 三重 滋賀 京都 大阪 兵庫 奈良 和歌山 鳥取 島根 岡山 広島 山口 徳島 香川 愛媛 高知 福岡 佐賀 長崎 熊本 大分 宮崎 鹿児島 沖縄".split()) + r")\s*$")
+_debug_count = 0
 
 # ========== セッション管理 ==========
 _session = None
@@ -254,7 +257,8 @@ def parse_race(venue_slug, race_id):
 
     # race_idから日付・競輪場・レース番号を解析
     # 構造: venue_id(2) + year(4) + month(2) + day(2) + 開催回(2) + レースNo(4)
-    date_str = f"{race_id[2:6]}-{race_id[6:8]}-{race_id[8:10]}"
+    start = datetime.strptime(race_id[2:10], "%Y%m%d")
+    date_str = (start + timedelta(days=int(race_id[10:12]) - 1)).strftime("%Y-%m-%d")
     try:
         race_no = int(race_id[12:16])
     except (ValueError, IndexError):
@@ -320,10 +324,13 @@ def parse_race(venue_slug, race_id):
 
     # --- ライン情報（テーブルを番号でなく内容で特定）---
     lineup_text = ""
+    lineup_raw = ""
     try:
         for t in tables:
             t_str = t.to_string()
             if "最 終 B S" in t_str or "周 回 ・ 戦 法" in t_str:
+                lineup_raw = " / ".join(
+                    ",".join("" if pd.isna(v) else str(v) for v in r) for r in t.values)
                 if len(t) >= 2:
                     marks  = [str(v) for v in t.iloc[0].values[1:] if str(v) not in ("nan", "NaN")]
                     banums = [str(v) for v in t.iloc[1].values[1:] if str(v) not in ("nan", "NaN")]
@@ -332,79 +339,71 @@ def parse_race(venue_slug, race_id):
     except Exception:
         pass
 
-    # --- レース結果テーブル（"着 順"が独立した列名として存在するテーブルを特定）---
-    result_lookup = {}
-    try:
-        for t in tables:
-            flat_cols = [flatten_col(c) for c in t.columns]
-            flat_cols_norm = [c.replace(" ", "").replace("\u3000", "") for c in flat_cols]
-            # "着順"が独立した列名として存在する（"日付/種目/着順/上り"のような埋め込みは除外）
-            if not any(c == "着順" for c in flat_cols_norm):
-                continue
-            t2 = t.copy()
-            t2.columns = flat_cols
-            rc_banum  = find_col(t2, ["車 番"]) or find_col(t2, ["車番"])
-            rc_rank   = find_col(t2, ["着 順"]) or find_col(t2, ["着順"])
-            rc_agari  = find_col(t2, ["上り"]) or find_col(t2, ["上 り"])
-            rc_finish = find_col(t2, ["決ま"]) or find_col(t2, ["決まり手"])
-            rc_margin = find_col(t2, ["着差"])
-            rc_winlose= find_col(t2, ["勝敗因"])
-            if not (rc_banum and rc_rank):
-                continue
-            for _, row in t2.iterrows():
-                try:
-                    banum = str(int(float(str(row[rc_banum]))))
-                    result_lookup[banum] = {
-                        "rank":        str(row[rc_rank]),
-                        "agari":       str(row[rc_agari])   if rc_agari   else "",
-                        "finish_type": str(row[rc_finish])  if rc_finish  else "",
-                        "margin":      str(row[rc_margin])  if rc_margin  else "",
-                        "win_lose":    str(row[rc_winlose]) if rc_winlose else "",
-                    }
-                except Exception:
-                    continue
-            if result_lookup:
-                break
-    except Exception:
-        pass
+    # --- レース結果テーブル（見出し「着」「着順」の両方に対応）---
+    def norm_col(c):
+        parts = c if isinstance(c, tuple) else (c,)
+        uniq = []
+        for p in parts:
+            p = re.sub(r"\s", "", str(p))
+            if "Unnamed" not in p and p not in uniq:
+                uniq.append(p)
+        return "".join(uniq)
 
-    # --- 払戻金テーブル（正規化マッチで特定・二車連単・三連勝単・三連複・ワイドを構造化取得）---
-    ni_sha_tan  = ""
-    san_ren_tan = ""
-    san_ren_fuku = ""
-    wide_list = []
-    try:
-        for t in tables:
-            t_str_norm = t.to_string().replace(" ", "").replace("\u3000", "")
-            if ("車連単" not in t_str_norm and "連勝単" not in t_str_norm
-                    and "連複" not in t_str_norm and "ワイド" not in t_str_norm):
+    result_lookup = {}
+    for t in tables:
+        t2 = t.copy()
+        t2.columns = [norm_col(c) for c in t.columns]
+        cols = list(t2.columns)
+        def pick(*keys):
+            return next((i for i, c in enumerate(cols) if any(k in c for k in keys)), None)
+        i_rank = next((i for i, c in enumerate(cols) if c in ("着", "着順")), None)
+        i_banum = pick("車番")
+        i_finish = pick("決ま", "決り")
+        if i_rank is None or i_banum is None or i_finish is None:
+            continue
+        opt = {"rank": i_rank, "agari": pick("上り"), "finish_type": i_finish,
+               "margin": pick("着差"), "win_lose": pick("勝敗因")}
+        for row in t2.itertuples(index=False):
+            try:
+                banum = str(int(float(str(row[i_banum]))))
+            except ValueError:
                 continue
-            for row_vals_raw in t.values:
-                vals_norm = [str(v).replace(" ", "").replace("\u3000", "") for v in row_vals_raw]
-                vals_orig = [str(v) for v in row_vals_raw]
-                for j, v in enumerate(vals_norm):
-                    if v == "単" and j > 0:
-                        prev = vals_norm[j - 1]
-                        nxt  = vals_orig[j + 1].strip() if j + 1 < len(vals_orig) else ""
-                        if "車連" in prev and not ni_sha_tan:
-                            ni_sha_tan = nxt
-                        if "連勝" in prev and not san_ren_tan:
-                            san_ren_tan = nxt
-                    if v == "複" and j > 0:
-                        prev = vals_norm[j - 1]
-                        nxt  = vals_orig[j + 1].strip() if j + 1 < len(vals_orig) else ""
-                        if "連勝" in prev and not san_ren_fuku:
-                            san_ren_fuku = nxt
-                    # ワイド: "ワイド" 単独セル or "ワイ"+"ド" 分割セルに対応
-                    is_wide = (v == "ワイド") or (v == "ド" and j > 0 and "ワイ" in vals_norm[j - 1])
-                    if is_wide and j + 1 < len(vals_orig):
-                        nxt = vals_orig[j + 1].strip()
-                        if nxt and nxt not in ("nan", "NaN"):
-                            wide_list.append(nxt)
+            result_lookup[banum] = {
+                k: "" if i is None or pd.isna(row[i]) else str(row[i]) for k, i in opt.items()}
+        if result_lookup:
             break
-    except Exception:
-        pass
-    wide = " / ".join(wide_list) if wide_list else ""
+
+    # --- 払戻金テーブル（「2車単」「二車連単」「3連単」「3連勝単」に対応）---
+    patterns = {
+        "ni_sha_tan":   r"(2|２|二)車連?単",
+        "san_ren_tan":  r"(3|３|三)連勝?単",
+        "san_ren_fuku": r"(3|３|三)連勝?複",
+        "wide":         r"ワイド",
+    }
+    found = {k: [] for k in patterns}
+    for t in tables:
+        for raw in t.values:
+            cells = ["" if pd.isna(v) else str(v).strip() for v in raw]
+            norm = [re.sub(r"\s", "", c) for c in cells]
+            for j in range(len(cells) - 1):
+                value = cells[j + 1]
+                if "円" not in value:
+                    continue
+                labels = [norm[j]] + ([norm[j - 1] + norm[j]] if j > 0 else [])
+                for key, pat in patterns.items():
+                    if any(re.fullmatch(pat, x) for x in labels) and value not in found[key]:
+                        found[key].append(value)
+    ni_sha_tan, san_ren_tan, san_ren_fuku, wide = (" / ".join(found[k]) for k in patterns)
+
+    # 読み取れないときは表の中身をログに出す（最初の2件だけ）
+    global _debug_count
+    if (not result_lookup or not ni_sha_tan) and _debug_count < 2:
+        _debug_count += 1
+        print(f"\n[DEBUG] {url} 着順={len(result_lookup)}件 2車単='{ni_sha_tan}'")
+        for n, t in enumerate(tables):
+            text = t.to_string()
+            if any(k in text + str(list(t.columns)) for k in ("円", "決", "周")):
+                print(f"[DEBUG] table{n} {list(t.columns)}\n{text[:600]}")
 
     MARK_MAP = {"◎": 6, "○": 5, "△": 4, "▲": 3, "注": 2, "×": 1}
 
@@ -420,12 +419,13 @@ def parse_race(venue_slug, race_id):
         # 選手名・府県・年齢・期別を分割（例: "外崎 一成  北海道/37/94"）
         raw_name = str(player[col_name]) if col_name else ""
         name, pref, age, term = "", "", "", ""
-        m = re.match(r"(.+?)\s+(\S+)/(\d+)/(\d+)", raw_name)
-        if m:
-            name = m.group(1).strip()
-            pref = m.group(2)
-            age  = m.group(3)
-            term = m.group(4)
+        m = re.match(r"(.+)/(\d+)/(\d+)/", raw_name + "/")
+        pm = PREF_RE.search(m.group(1)) if m else None
+        if pm:
+            name = m.group(1)[:pm.start()].strip()
+            pref = re.sub(r"\s", "", pm.group(0))
+            age  = m.group(2)
+            term = m.group(3)
         else:
             name = raw_name
 
@@ -435,6 +435,7 @@ def parse_race(venue_slug, race_id):
             "date":         date_str,
             "race_no":      race_no,
             "lineup":       lineup_text,
+            "lineup_raw":   lineup_raw,
             "ni_sha_tan":   ni_sha_tan,
             "san_ren_tan":  san_ren_tan,
             "san_ren_fuku": san_ren_fuku,
@@ -503,7 +504,8 @@ def scrape_month(year, month, resume=False):
                 parse_empty += 1
                 if parse_empty <= 5:  # 最初の5件だけ警告表示
                     print(f"  ⚠️  空データ: {venue_slug}/{race_id}")
-            done_items.append((venue_slug, race_id))
+            if any(r["rank"] for r in rows):
+                done_items.append((venue_slug, race_id))
             human_wait()
 
             if (i + 1) % BATCH_SIZE == 0:
@@ -523,6 +525,7 @@ def scrape_month(year, month, resume=False):
 
     print(f"\n📊 最終集計: 成功={parse_success} 空={parse_empty} 累計行数={len(all_rows)}")
     save_checkpoint(year, month, done_items, all_rows)
+    all_rows = list({(str(r["race_id"]), str(r["banum"])): r for r in all_rows}.values())
     return all_rows
 
 def save_month_csv(year, month, rows):
