@@ -325,6 +325,13 @@ def parse_race(venue_slug, race_id):
     # --- ライン情報（テーブルを番号でなく内容で特定）---
     lineup_text = ""
     lineup_raw = ""
+    # レース名（「発走予定」の直前の文字）を区分として保存
+    import unicodedata
+    page = unicodedata.normalize("NFKC", BeautifulSoup(resp.text, "html.parser").get_text(" "))
+    page = re.sub(r"\s+", " ", page)
+    head = page.split("発走予定")[0][-60:] if "発走予定" in page else ""
+    km = re.search(r"[ASL]級.*", head)
+    race_type = re.sub(r"\s*変更\s*$", "", km.group(0)).strip() if km else head.strip()
     try:
         for t in tables:
             t_str = t.to_string()
@@ -436,6 +443,7 @@ def parse_race(venue_slug, race_id):
             "race_no":      race_no,
             "lineup":       lineup_text,
             "lineup_raw":   lineup_raw,
+            "race_type":    race_type,
             "ni_sha_tan":   ni_sha_tan,
             "san_ren_tan":  san_ren_tan,
             "san_ren_fuku": san_ren_fuku,
